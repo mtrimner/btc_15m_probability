@@ -13,7 +13,7 @@ import pandas as pd
 
 from .constants import CANDLE_SECONDS, FEATURE_VERSION, ROLLING_WINDOWS
 from .storage import discover_snapshot_files, read_snapshot_directory, save_dataframe
-from .utils import floor_to_candle_start, hour_day_cyclical_features, safe_div, write_json
+from .utils import hour_day_cyclical_features, write_json
 
 LOGGER = logging.getLogger(__name__)
 EPS = 1e-12
@@ -104,6 +104,12 @@ def _group_rolling_sum(df: pd.DataFrame, group_col: str, value_col: str, window:
 def _group_rolling_std(df: pd.DataFrame, group_col: str, value_col: str, window: int) -> pd.Series:
     return df.groupby(group_col)[value_col].transform(
         lambda series: series.rolling(window=window, min_periods=window).std(ddof=0)
+    )
+
+
+def _rolling_mean_by_block(series: pd.Series, block_ids: pd.Series, window: int) -> pd.Series:
+    return series.groupby(block_ids).transform(
+        lambda values: values.rolling(window=window, min_periods=1).mean()
     )
 
 
@@ -217,33 +223,47 @@ def build_feature_frame(
     )
 
     df["candle_start_ts"] = (df["second_ts"] // CANDLE_SECONDS) * CANDLE_SECONDS
-    candle_group = df.groupby("candle_start_ts", sort=True)
-    df["second_in_candle"] = candle_group.cumcount().astype(int)
+    df["second_in_candle"] = (df["second_ts"] - df["candle_start_ts"]).astype(int)
     df["candle_elapsed_s"] = df["second_in_candle"] + 1
     df["time_remaining_s"] = CANDLE_SECONDS - df["candle_elapsed_s"]
     df["time_remaining_frac"] = df["time_remaining_s"] / float(CANDLE_SECONDS)
     df["candle_elapsed_frac"] = df["candle_elapsed_s"] / float(CANDLE_SECONDS)
+    candle_group = df.groupby("candle_start_ts", sort=True)
+    candle_segment_keys = ["segment_id", "candle_start_ts"]
+    candle_segment_group = df.groupby(candle_segment_keys, sort=True)
 
     trade_high_proxy = df["max_trade_px"].fillna(df["ref_price"])
     trade_low_proxy = df["min_trade_px"].fillna(df["ref_price"])
-    df["cum_volume_candle"] = candle_group["trade_volume"].cumsum().fillna(0.0)
-    df["cum_notional_candle"] = candle_group["trade_notional"].cumsum().fillna(0.0)
-    df["cum_signed_volume_candle"] = candle_group["aggressor_signed_volume"].cumsum().fillna(0.0)
-    df["cum_trade_count_candle"] = candle_group["trade_count"].cumsum().fillna(0)
-    df["candle_high_so_far"] = trade_high_proxy.groupby(df["candle_start_ts"]).cummax()
-    df["candle_low_so_far"] = trade_low_proxy.groupby(df["candle_start_ts"]).cummin()
-    df["cum_sq_ret_candle"] = candle_group["ret_sq_1s"].cumsum().fillna(0.0)
+    df["cum_volume_candle"] = candle_segment_group["trade_volume"].cumsum().fillna(0.0)
+    df["cum_notional_candle"] = candle_segment_group["trade_notional"].cumsum().fillna(0.0)
+    df["cum_signed_volume_candle"] = candle_segment_group["aggressor_signed_volume"].cumsum().fillna(0.0)
+    df["cum_trade_count_candle"] = candle_segment_group["trade_count"].cumsum().fillna(0)
+    df["candle_high_so_far"] = trade_high_proxy.groupby([df["segment_id"], df["candle_start_ts"]]).cummax()
+    df["candle_low_so_far"] = trade_low_proxy.groupby([df["segment_id"], df["candle_start_ts"]]).cummin()
+    df["cum_sq_ret_candle"] = candle_segment_group["ret_sq_1s"].cumsum().fillna(0.0)
     df["candle_realized_vol_so_far"] = np.sqrt(df["cum_sq_ret_candle"])
     df["candle_vwap_so_far"] = np.where(
         df["cum_volume_candle"] > 0.0,
         df["cum_notional_candle"] / df["cum_volume_candle"].clip(lower=EPS),
         df["ref_price"],
     )
+    observed_candle_stats = (
+        df.groupby(candle_segment_keys, sort=True)
+        .agg(
+            observed_candle_open_px=("first_trade_px", _first_valid),
+            observed_candle_first_second=("second_in_candle", "min"),
+        )
+        .reset_index()
+    )
+    observed_candle_stats["observed_from_candle_start"] = observed_candle_stats[
+        "observed_candle_first_second"
+    ].eq(0)
 
     candle_stats = (
         candle_group.apply(
             lambda group: pd.Series(
                 {
+                    "segment_id_first": int(group["segment_id"].iloc[0]),
                     "segment_count": group["segment_id"].nunique(),
                     "row_count": int(group["second_ts"].nunique()),
                     "candle_open_px": _first_valid(group["first_trade_px"]),
@@ -273,15 +293,39 @@ def build_feature_frame(
     candle_stats["candle_range"] = (
         candle_stats["candle_high_px"] - candle_stats["candle_low_px"]
     ) / candle_stats["candle_open_px"].clip(lower=EPS)
+    complete_candle_mask = candle_stats["valid_complete_candle"].fillna(False)
+    context_block_id = (
+        candle_stats["segment_id_first"].ne(candle_stats["segment_id_first"].shift())
+        | ~complete_candle_mask
+        | ~complete_candle_mask.shift(fill_value=False)
+    ).cumsum()
+    candle_stats["prev_candle_available"] = (
+        complete_candle_mask.groupby(context_block_id).shift(1, fill_value=False).astype(int)
+    )
+    for source_col, prev_col, mean_col in [
+        ("candle_return", "prev_candle_return_1", "prev3_candle_return_mean"),
+        ("candle_range", "prev_candle_range_1", "prev3_candle_range_mean"),
+        ("candle_volume", "prev_candle_volume_1", "prev3_candle_volume_mean"),
+    ]:
+        prior_values = candle_stats[source_col].where(complete_candle_mask).groupby(context_block_id).shift(1)
+        candle_stats[prev_col] = prior_values
+        candle_stats[mean_col] = _rolling_mean_by_block(prior_values, context_block_id, window=3)
 
-    candle_stats["prev_candle_available"] = candle_stats["valid_complete_candle"].astype(bool).shift(1, fill_value=False).astype(int)
-    candle_stats["prev_candle_return_1"] = candle_stats["candle_return"].shift(1)
-    candle_stats["prev_candle_range_1"] = candle_stats["candle_range"].shift(1)
-    candle_stats["prev_candle_volume_1"] = candle_stats["candle_volume"].shift(1)
-    candle_stats["prev3_candle_return_mean"] = candle_stats["candle_return"].shift(1).rolling(3, min_periods=1).mean()
-    candle_stats["prev3_candle_range_mean"] = candle_stats["candle_range"].shift(1).rolling(3, min_periods=1).mean()
-    candle_stats["prev3_candle_volume_mean"] = candle_stats["candle_volume"].shift(1).rolling(3, min_periods=1).mean()
-
+    df = df.merge(
+        observed_candle_stats[
+            [
+                "segment_id",
+                "candle_start_ts",
+                "observed_candle_open_px",
+                "observed_from_candle_start",
+            ]
+        ],
+        on=["segment_id", "candle_start_ts"],
+        how="left",
+    )
+    df["candle_open_known"] = df["observed_from_candle_start"].fillna(False) & df[
+        "observed_candle_open_px"
+    ].notna()
     df = df.merge(
         candle_stats[
             [
@@ -308,8 +352,12 @@ def build_feature_frame(
         how="left",
     )
 
-    df["log_mid_over_open"] = np.log(df["mid_price"].clip(lower=EPS) / df["candle_open_px"].clip(lower=EPS))
-    df["log_ref_over_open"] = np.log(df["ref_price"].clip(lower=EPS) / df["candle_open_px"].clip(lower=EPS))
+    df["log_mid_over_open"] = np.log(
+        df["mid_price"].clip(lower=EPS) / df["observed_candle_open_px"].clip(lower=EPS)
+    )
+    df["log_ref_over_open"] = np.log(
+        df["ref_price"].clip(lower=EPS) / df["observed_candle_open_px"].clip(lower=EPS)
+    )
     df["ref_vs_vwap_bps"] = 10_000.0 * (
         df["ref_price"] - df["candle_vwap_so_far"]
     ) / df["candle_vwap_so_far"].clip(lower=EPS)
@@ -433,8 +481,8 @@ def build_feature_frame(
         df[column] = df[column].fillna(0.0)
 
     df["model_ready"] = (df["segment_pos"] >= max(warmup_s - 1, max(ROLLING_WINDOWS) - 1)).astype(int)
-    rows_per_candle = df.groupby("candle_start_ts")["second_ts"].transform("count")
-    df["sample_weight"] = 1.0 / rows_per_candle.clip(lower=1)
+    df["ready_for_scoring"] = ((df["model_ready"] == 1) & df["candle_open_known"]).astype(int)
+    df["sample_weight"] = 0.0
 
     if attach_labels:
         df["target_green"] = np.where(
@@ -443,7 +491,13 @@ def build_feature_frame(
             np.where(df["candle_close_px"] < df["candle_open_px"], 0.0, np.nan),
         )
         df["label_available"] = df["valid_complete_candle"].fillna(False) & df["target_green"].notna()
-        df["is_trainable"] = (df["model_ready"] == 1) & df["label_available"]
+        df["is_trainable"] = (df["ready_for_scoring"] == 1) & df["label_available"]
+        trainable_rows_per_candle = df.groupby("candle_start_ts")["is_trainable"].transform("sum")
+        df["sample_weight"] = np.where(
+            df["is_trainable"],
+            1.0 / trainable_rows_per_candle.clip(lower=1),
+            0.0,
+        )
     else:
         df["target_green"] = np.nan
         df["label_available"] = False

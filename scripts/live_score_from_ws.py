@@ -19,10 +19,13 @@ from typing import Deque
 
 import pandas as pd
 
+from btc15m_prob.constants import ROLLING_WINDOWS
 from btc15m_prob.dataset_core import FEATURE_COLUMNS, build_feature_frame
 from btc15m_prob.model_core import ElasticNetLogisticModel
 from btc15m_prob.recorder_core import CoinbaseRecorder, RecorderConfig
 from btc15m_prob.utils import ensure_dir
+
+DEFAULT_WARMUP_S = 300
 
 
 class LiveScorer:
@@ -35,6 +38,7 @@ class LiveScorer:
         self.model = model
         self.history: Deque[dict] = deque(maxlen=history_seconds)
         self.output_jsonl = output_jsonl
+        self.min_history_rows = max(DEFAULT_WARMUP_S, max(ROLLING_WINDOWS))
         self._handle = None
         if self.output_jsonl is not None:
             ensure_dir(self.output_jsonl.parent)
@@ -47,7 +51,7 @@ class LiveScorer:
 
     def on_snapshot(self, row: dict) -> None:
         self.history.append(dict(row))
-        if len(self.history) < 400:
+        if len(self.history) < self.min_history_rows:
             return
 
         frame = pd.DataFrame(list(self.history))
@@ -55,7 +59,7 @@ class LiveScorer:
         if features.empty:
             return
         latest = features.iloc[-1]
-        ready = int(latest.get("model_ready", 0)) == 1
+        ready = int(latest.get("ready_for_scoring", 0)) == 1
         payload = {
             "second_ts": int(latest["second_ts"]),
             "candle_start_ts": int(latest["candle_start_ts"]),
