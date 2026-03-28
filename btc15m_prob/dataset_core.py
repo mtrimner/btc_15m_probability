@@ -377,6 +377,8 @@ def build_feature_frame(
         on="candle_start_ts",
         how="left",
     )
+    # Consolidate blocks before adding the large batch of engineered feature columns.
+    df = df.copy()
 
     candle_open_known_mask = df["candle_open_known"].fillna(False)
     df["log_mid_over_open"] = np.nan
@@ -490,6 +492,9 @@ def build_feature_frame(
         df[f"add_cancel_imbalance_{window}s"] = _group_rolling_sum(
             df, "segment_id", "add_cancel_imbalance_1s", window
         ).fillna(0.0)
+
+    # Defragment again before the final readiness/label columns to keep live scoring logs quiet.
+    df = df.copy()
 
     per_sec_std_300 = _group_rolling_std(df, "segment_id", "ret_1s_raw", 300).fillna(0.0)
     expected_remaining_std = per_sec_std_300 * np.sqrt(df["time_remaining_s"].clip(lower=1.0))

@@ -322,8 +322,27 @@ Once smoke-tested:
 
 - leave the recorder running longer,
 - keep the snapshot files as the main retained dataset,
+- keep recordings under a directory tree separate from built datasets and model artifacts,
 - retrain periodically,
 - compare metrics across runs.
+
+Recommended layout:
+
+```text
+data/
+  recordings/
+    run_01/
+      snapshots/
+      raw/
+    run_02/
+      snapshots/
+      raw/
+  datasets/
+  artifacts/
+  runtime/
+```
+
+Important: `build_training_dataset.py` recursively reads `.parquet` and `.csv.gz` files under its input path. Point it at `data/recordings` or an individual `run_xx/snapshots` directory, not at a parent folder that also contains built datasets.
 
 ## Common gotchas
 

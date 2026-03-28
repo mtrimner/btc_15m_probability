@@ -305,7 +305,26 @@ Once the smoke test is stable, record longer:
 
 - keep raw logs optional and short-retention,
 - keep snapshot storage as the primary retained dataset,
+- keep recordings under a tree separate from built datasets and model artifacts,
 - retrain periodically and compare metrics.
+
+Recommended layout:
+
+```text
+data/
+  recordings/
+    run_01/
+      snapshots/
+      raw/
+    run_02/
+      snapshots/
+      raw/
+  datasets/
+  artifacts/
+  runtime/
+```
+
+`build_training_dataset.py` recursively reads snapshot files under the supplied input path, so it should be pointed at `data/recordings` or an individual `run_xx/snapshots` directory, not at a parent folder that also contains built dataset `.parquet` files.
 
 ## 12. Rust integration plan
 

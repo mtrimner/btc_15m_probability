@@ -62,7 +62,7 @@ python scripts/train_probability_model.py \
 
 Artifacts written to `./artifacts/model_v1`:
 
-- `model.json` – deployable logistic model + scaler + calibration mappings
+- `model.json` – deployable logistic model + scaler + optional calibration mappings
 - `metrics.json` – raw vs calibrated metrics
 - `coefficients.csv` – feature coefficients sorted by absolute value
 
@@ -93,6 +93,26 @@ python scripts/record_coinbase_ws.py --output-dir ./data/snapshots --format csv.
 
 The important design choice is that the recorder stores **1-second derived state**, not the full raw order book/update stream permanently. That keeps storage practical on a laptop.
 
+## Recommended directory layout
+
+For longer collection runs, keep recordings separate from built datasets and trained artifacts:
+
+```text
+data/
+  recordings/
+    run_01/
+      snapshots/
+      raw/
+    run_02/
+      snapshots/
+      raw/
+  datasets/
+  artifacts/
+  runtime/
+```
+
+This matters because `build_training_dataset.py` recursively reads `.parquet` and `.csv.gz` files under the input path. Point it at `./data/recordings`, not a parent folder that also contains built datasets or model artifacts.
+
 ## Short test runs vs long recording runs
 
 You do **not** need 30 days of data to test the pipeline.
@@ -108,6 +128,8 @@ That longer smoke test is enough to verify that:
 - training/export succeeds.
 
 Once that works, leave the recorder running longer.
+
+On very short datasets, `prob_green_raw` will usually be the more informative live number. Bucketed isotonic calibration can be unstable until you have materially more data.
 
 ## Integration into Rust
 
