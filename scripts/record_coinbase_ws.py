@@ -33,6 +33,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--batch-size", type=int, default=1_000)
     parser.add_argument("--large-trade-size-btc", type=float, default=1.0)
+    parser.add_argument(
+        "--emit-lag-s",
+        type=int,
+        default=2,
+        help="Delay snapshot emission by a small amount so exchange-timestamped events land in the correct second.",
+    )
     parser.add_argument("--log-level", default="INFO")
     return parser.parse_args()
 
@@ -56,6 +62,7 @@ async def async_main() -> None:
         batch_size=args.batch_size,
         large_trade_size_btc=args.large_trade_size_btc,
         log_level=args.log_level,
+        emit_lag_s=args.emit_lag_s,
     )
     recorder = CoinbaseRecorder(config=config)
     await recorder.run()

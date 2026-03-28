@@ -62,6 +62,33 @@ def make_row(session_id: str, session_start_ts_s: int, second_ts: int, price: fl
 
 
 class BuildFeatureFrameTests(unittest.TestCase):
+    def test_candle_open_not_known_until_first_trade_occurs(self) -> None:
+        base = 1_700_000_000
+        candle_start = base - (base % CANDLE_SECONDS)
+        rows = []
+        for idx in range(400):
+            trade_count = 0 if idx < 2 else 1
+            rows.append(
+                make_row(
+                    "trade_delay",
+                    candle_start,
+                    candle_start + idx,
+                    30_500.0 + idx * 0.1,
+                    trade_count=trade_count,
+                )
+            )
+
+        features = build_feature_frame(pd.DataFrame(rows), attach_labels=False)
+
+        row0 = features.iloc[0]
+        row1 = features.iloc[1]
+        row2 = features.iloc[2]
+        self.assertEqual(int(row0["candle_open_known"]), 0)
+        self.assertEqual(int(row0["ready_for_scoring"]), 0)
+        self.assertEqual(int(row1["candle_open_known"]), 0)
+        self.assertEqual(int(row1["ready_for_scoring"]), 0)
+        self.assertEqual(int(row2["candle_open_known"]), 1)
+
     def test_partial_candle_uses_absolute_time_and_not_ready_for_scoring(self) -> None:
         base = 1_700_000_000
         candle_start = base - (base % CANDLE_SECONDS)

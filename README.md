@@ -33,6 +33,8 @@ python scripts/record_coinbase_ws.py \
 
 Stop it after a couple of hours with `Ctrl-C`.
 
+The recorder emits rows with a small default lag of 2 seconds so exchange-timestamped trades and level2 updates can still be assigned to the correct second.
+
 ### 2. Inspect the recording
 
 ```bash
@@ -73,7 +75,7 @@ python scripts/live_score_from_ws.py \
   --output-jsonl ./runtime/live_probs.jsonl
 ```
 
-This prints one JSON line per second once the model warmup is ready.
+This prints one JSON line per second once the model warmup is ready. The live probabilities are intentionally delayed by a small default lag of 2 seconds so the underlying snapshots stay correctly bucketed by exchange event time.
 
 Example output:
 
@@ -95,7 +97,9 @@ The important design choice is that the recorder stores **1-second derived state
 
 You do **not** need 30 days of data to test the pipeline.
 
-A short 2–4 hour run is enough to verify that:
+A short run is enough to verify the recorder and dataset builder, but **3–4 hours is the practical minimum if you also want the trainer to succeed**. The trainer currently expects at least 10 complete candles, and short runs usually lose partial first/last candles.
+
+That longer smoke test is enough to verify that:
 
 - the recorder stays connected,
 - gap handling works,

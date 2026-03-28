@@ -63,7 +63,9 @@ The implementation assumes:
 
 ### 4.2 Output
 
-The recorder emits one row per second with:
+The recorder emits one row per second with a small default lag (`emit_lag_s = 2`) so exchange-timestamped trades and level2 updates can still land in the correct historical second.
+
+Each emitted row contains:
 
 - session metadata,
 - heartbeat/gap state,
@@ -285,11 +287,13 @@ The live scorer waits for at least the longest feature window plus the configure
 
 ### 11.1 Smoke test first
 
-1. Record 2–4 hours.
+1. Record 3–4 hours if you want the trainer to succeed too.
 2. Run `inspect_recordings.py`.
 3. Build the dataset.
 4. Train and export the model.
 5. Run the live scorer.
+
+Shorter runs are still useful for recorder and dataset smoke tests, but the trainer currently needs at least 10 complete candles and short runs usually lose the partial first and last candles.
 
 Only after that should you start a multi-week recording job.
 

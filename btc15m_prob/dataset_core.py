@@ -113,6 +113,24 @@ def _rolling_mean_by_block(series: pd.Series, block_ids: pd.Series, window: int)
     )
 
 
+def _actual_trade_mask(group: pd.DataFrame) -> pd.Series:
+    return (
+        group["trade_count"].fillna(0).gt(0)
+        & group["first_trade_px"].notna()
+        & np.isfinite(group["first_trade_px"])
+    )
+
+
+def _first_actual_trade_second(group: pd.DataFrame) -> float:
+    actual_trades = group.loc[_actual_trade_mask(group), "second_in_candle"]
+    return float(actual_trades.iloc[0]) if not actual_trades.empty else math.nan
+
+
+def _observed_candle_open(group: pd.DataFrame) -> float:
+    actual_trades = group.loc[_actual_trade_mask(group), "first_trade_px"]
+    return float(actual_trades.iloc[0]) if not actual_trades.empty else math.nan
+
+
 def build_feature_frame(
     snapshot_df: pd.DataFrame,
     *,
@@ -249,15 +267,18 @@ def build_feature_frame(
     )
     observed_candle_stats = (
         df.groupby(candle_segment_keys, sort=True)
-        .agg(
-            observed_candle_open_px=("first_trade_px", _first_valid),
-            observed_candle_first_second=("second_in_candle", "min"),
+        .apply(
+            lambda group: pd.Series(
+                {
+                    "observed_first_row_second": int(group["second_in_candle"].min()),
+                    "observed_candle_first_trade_second": _first_actual_trade_second(group),
+                    "observed_candle_open_px": _observed_candle_open(group),
+                }
+            )
         )
         .reset_index()
     )
-    observed_candle_stats["observed_from_candle_start"] = observed_candle_stats[
-        "observed_candle_first_second"
-    ].eq(0)
+    observed_candle_stats["observed_from_candle_start"] = observed_candle_stats["observed_first_row_second"].eq(0)
 
     candle_stats = (
         candle_group.apply(
@@ -316,6 +337,8 @@ def build_feature_frame(
             [
                 "segment_id",
                 "candle_start_ts",
+                "observed_first_row_second",
+                "observed_candle_first_trade_second",
                 "observed_candle_open_px",
                 "observed_from_candle_start",
             ]
@@ -323,9 +346,12 @@ def build_feature_frame(
         on=["segment_id", "candle_start_ts"],
         how="left",
     )
-    df["candle_open_known"] = df["observed_from_candle_start"].fillna(False) & df[
-        "observed_candle_open_px"
-    ].notna()
+    df["candle_open_known"] = (
+        df["observed_from_candle_start"].fillna(False)
+        & df["observed_candle_open_px"].notna()
+        & df["observed_candle_first_trade_second"].notna()
+        & df["second_in_candle"].ge(df["observed_candle_first_trade_second"].fillna(np.inf))
+    )
     df = df.merge(
         candle_stats[
             [
@@ -352,11 +378,16 @@ def build_feature_frame(
         how="left",
     )
 
-    df["log_mid_over_open"] = np.log(
-        df["mid_price"].clip(lower=EPS) / df["observed_candle_open_px"].clip(lower=EPS)
+    candle_open_known_mask = df["candle_open_known"].fillna(False)
+    df["log_mid_over_open"] = np.nan
+    df["log_ref_over_open"] = np.nan
+    df.loc[candle_open_known_mask, "log_mid_over_open"] = np.log(
+        df.loc[candle_open_known_mask, "mid_price"].clip(lower=EPS)
+        / df.loc[candle_open_known_mask, "observed_candle_open_px"].clip(lower=EPS)
     )
-    df["log_ref_over_open"] = np.log(
-        df["ref_price"].clip(lower=EPS) / df["observed_candle_open_px"].clip(lower=EPS)
+    df.loc[candle_open_known_mask, "log_ref_over_open"] = np.log(
+        df.loc[candle_open_known_mask, "ref_price"].clip(lower=EPS)
+        / df.loc[candle_open_known_mask, "observed_candle_open_px"].clip(lower=EPS)
     )
     df["ref_vs_vwap_bps"] = 10_000.0 * (
         df["ref_price"] - df["candle_vwap_so_far"]
@@ -462,11 +493,12 @@ def build_feature_frame(
 
     per_sec_std_300 = _group_rolling_std(df, "segment_id", "ret_1s_raw", 300).fillna(0.0)
     expected_remaining_std = per_sec_std_300 * np.sqrt(df["time_remaining_s"].clip(lower=1.0))
-    df["z_open_remaining_300"] = np.where(
-        expected_remaining_std > 0.0,
-        df["log_ref_over_open"] / expected_remaining_std.clip(lower=EPS),
-        0.0,
+    df["z_open_remaining_300"] = np.nan
+    z_mask = candle_open_known_mask & (expected_remaining_std > 0.0)
+    df.loc[z_mask, "z_open_remaining_300"] = (
+        df.loc[z_mask, "log_ref_over_open"] / expected_remaining_std.loc[z_mask].clip(lower=EPS)
     )
+    df.loc[candle_open_known_mask & ~z_mask, "z_open_remaining_300"] = 0.0
 
     df["prev_candle_available"] = df["prev_candle_available"].fillna(0).astype(int)
     prev_fill_zero = [

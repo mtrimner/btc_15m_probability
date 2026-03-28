@@ -53,10 +53,15 @@ class BucketedCalibrator:
     def bucket_key_for(self, time_remaining_s: float | int) -> str:
         return remaining_bucket_key(time_remaining_s)
 
+    def has_any_mapping(self) -> bool:
+        return self.global_mapping is not None or bool(self.bucket_mappings)
+
     def transform(self, probabilities: np.ndarray | Sequence[float], time_remaining_s: np.ndarray | Sequence[float]) -> np.ndarray:
         probs = np.asarray(probabilities, dtype=float)
         times = np.asarray(time_remaining_s, dtype=float)
         output = np.clip(probs, 0.0, 1.0).copy()
+        if not self.has_any_mapping():
+            return output
         for key, mapping in self.bucket_mappings.items():
             low_s, high_s = [int(part) for part in key.split("_")]
             mask = (times >= low_s) & (times < high_s)
@@ -210,12 +215,11 @@ def fit_bucketed_isotonic(
         return calibrator
 
     if len(np.unique(y)) < 2:
-        constant = float(y[0]) if len(y) else 0.5
-        calibrator.global_mapping = IsotonicMap(x_thresholds=[0.0, 1.0], y_thresholds=[constant, constant])
-    else:
-        global_iso = IsotonicRegression(out_of_bounds="clip")
-        global_iso.fit(probs, y)
-        calibrator.global_mapping = IsotonicMap.from_sklearn(global_iso)
+        return calibrator
+
+    global_iso = IsotonicRegression(out_of_bounds="clip")
+    global_iso.fit(probs, y)
+    calibrator.global_mapping = IsotonicMap.from_sklearn(global_iso)
 
     for low_s, high_s in TIME_REMAINING_BUCKETS:
         mask = (times >= low_s) & (times < high_s)

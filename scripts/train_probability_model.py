@@ -142,6 +142,17 @@ if __name__ == "__main__":
         time_remaining_s=t_cal,
         min_bucket_samples=args.min_bucket_samples,
     )
+    calibration_skipped_reason = None
+    if len(p_cal_raw) == 0:
+        calibration_skipped_reason = "empty_calibration_split"
+    elif len(np.unique(y_cal)) < 2:
+        calibration_skipped_reason = "single_class_calibration_split"
+    calibration_info = {
+        "calibration_used": calibrator.has_any_mapping(),
+        "calibration_global_used": calibrator.global_mapping is not None,
+        "calibration_bucket_count": int(len(calibrator.bucket_mappings)),
+        "calibration_skipped_reason": calibration_skipped_reason,
+    }
 
     model_json = ElasticNetLogisticModel(
         feature_names=FEATURE_COLUMNS,
@@ -159,6 +170,7 @@ if __name__ == "__main__":
     p_test = calibrator.transform(p_test_raw, t_test)
 
     metrics = {
+        "calibration": calibration_info,
         "raw": {
             "train": classification_metrics(y_train, p_train_raw),
             "cal": classification_metrics(y_cal, p_cal_raw),
@@ -197,6 +209,7 @@ if __name__ == "__main__":
             "l1_ratio": args.l1_ratio,
             "max_iter": args.max_iter,
         },
+        **calibration_info,
     }
 
     model_path = model_json.save_json(args.output_dir / "model.json", metadata=metadata)
@@ -218,6 +231,7 @@ if __name__ == "__main__":
         "test_log_loss_calibrated": metrics["calibrated"]["test"]["log_loss"],
         "test_brier_calibrated": metrics["calibrated"]["test"]["brier"],
         "test_accuracy_calibrated": metrics["calibrated"]["test"]["accuracy"],
+        "calibration_used": calibration_info["calibration_used"],
         "train_candles": train_n,
         "cal_candles": cal_n,
         "test_candles": test_n,

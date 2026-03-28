@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import signal
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Optional
 
 import orjson
 import websockets
@@ -22,6 +22,34 @@ from .utils import parse_coinbase_timestamp, ts_to_epoch_s
 
 LOGGER = logging.getLogger(__name__)
 SnapshotHandler = Callable[[dict], None]
+BOGUS_EVENT_TIME_CUTOFF_S = 946_684_800  # 2000-01-01 UTC
+
+
+def _parse_exchange_second(value: str | None) -> int | None:
+    parsed = parse_coinbase_timestamp(value)
+    if parsed is not None:
+        return ts_to_epoch_s(parsed)
+    if not value:
+        return None
+    cleaned = value.split(" UTC", 1)[0].split(" m=+", 1)[0].strip()
+    parts = cleaned.split()
+    if len(parts) != 3:
+        return None
+    date_part, time_part, offset_part = parts
+    fmt = "%Y-%m-%d %H:%M:%S %z"
+    if "." in time_part:
+        prefix, fractional = time_part.split(".", 1)
+        time_part = f"{prefix}.{fractional[:6]}"
+        fmt = "%Y-%m-%d %H:%M:%S.%f %z"
+    try:
+        parsed_dt = datetime.strptime(f"{date_part} {time_part} {offset_part}", fmt)
+    except ValueError:
+        return None
+    return int(parsed_dt.timestamp())
+
+
+def _is_bogus_event_second(second_ts: int | None) -> bool:
+    return second_ts is None or second_ts < BOGUS_EVENT_TIME_CUTOFF_S
 
 
 @dataclass
@@ -64,8 +92,22 @@ class TradeSecondAccumulator:
     def aggressor_signed_volume(self) -> float:
         return self.aggressor_buy_volume - self.aggressor_sell_volume
 
-    def reset(self) -> None:
-        self.__dict__.update(type(self)().__dict__)
+    def row_fields(self) -> dict[str, float | int | None]:
+        return {
+            "first_trade_px": self.first_trade_px,
+            "last_trade_px": self.last_trade_px,
+            "max_trade_px": self.max_trade_px,
+            "min_trade_px": self.min_trade_px,
+            "trade_count": self.trade_count,
+            "trade_volume": self.trade_volume,
+            "trade_notional": self.trade_notional,
+            "aggressor_buy_volume": self.aggressor_buy_volume,
+            "aggressor_sell_volume": self.aggressor_sell_volume,
+            "aggressor_signed_volume": self.aggressor_signed_volume,
+            "aggressor_buy_count": self.aggressor_buy_count,
+            "aggressor_sell_count": self.aggressor_sell_count,
+            "large_trade_count": self.large_trade_count,
+        }
 
 
 @dataclass
@@ -92,8 +134,15 @@ class BookFlowAccumulator:
             else:
                 self.ask_cancel_size += abs(diff)
 
-    def reset(self) -> None:
-        self.__dict__.update(type(self)().__dict__)
+    def row_fields(self) -> dict[str, float | int]:
+        return {
+            "bid_update_count": self.bid_update_count,
+            "ask_update_count": self.ask_update_count,
+            "bid_add_size": self.bid_add_size,
+            "bid_cancel_size": self.bid_cancel_size,
+            "ask_add_size": self.ask_add_size,
+            "ask_cancel_size": self.ask_cancel_size,
+        }
 
 
 @dataclass
@@ -106,6 +155,7 @@ class RecorderConfig:
     raw_dir: Path | None = None
     large_trade_size_btc: float = DEFAULT_LARGE_TRADE_SIZE_BTC
     log_level: str = "INFO"
+    emit_lag_s: int = 2
 
 
 class CoinbaseRecorder:
@@ -117,18 +167,25 @@ class CoinbaseRecorder:
         self.config = config
         self.snapshot_handlers = snapshot_handlers or []
         self.orderbook = OrderBook()
-        self.trade_acc = TradeSecondAccumulator()
-        self.book_flow_acc = BookFlowAccumulator()
 
         self.stop_event = asyncio.Event()
         self.session_id = ""
         self.session_start_ts_s = 0
         self.reconnect_index = 0
-        self.last_trade_price: float | None = None
-        self.last_trade_ts_s: int | None = None
-        self.heartbeat_counter: int | None = None
-        self.last_heartbeat_ts_s: int | None = None
-        self.heartbeat_gap_pending = False
+
+        self.trade_buckets: dict[int, TradeSecondAccumulator] = {}
+        self.book_flow_buckets: dict[int, BookFlowAccumulator] = {}
+        self.book_snapshot_by_second: dict[int, dict] = {}
+        self.heartbeat_counter_by_second: dict[int, int] = {}
+        self.heartbeat_gap_seconds: set[int] = set()
+
+        self.next_emit_second: int | None = None
+        self.last_emitted_book_snapshot: dict | None = None
+        self.last_emitted_trade_price: float | None = None
+        self.last_emitted_trade_second: int | None = None
+        self.last_emitted_heartbeat_counter: int | None = None
+        self.last_emitted_heartbeat_second: int | None = None
+        self.last_received_heartbeat_counter: int | None = None
 
         self.snapshot_writer: SnapshotBatchWriter | None = None
         self.raw_writer: JsonlGzipWriter | None = None
@@ -160,7 +217,12 @@ class CoinbaseRecorder:
     async def _run_single_connection(self) -> None:
         self._new_session()
         LOGGER.info("Connecting to %s for %s", self.config.ws_url, self.config.product_id)
-        async with websockets.connect(self.config.ws_url, ping_interval=20, ping_timeout=20, max_size=8_388_608) as ws:
+        async with websockets.connect(
+            self.config.ws_url,
+            ping_interval=20,
+            ping_timeout=20,
+            max_size=8_388_608,
+        ) as ws:
             await self._subscribe(ws)
             self.flush_task = asyncio.create_task(self._flush_loop(), name="snapshot_flush_loop")
             try:
@@ -169,6 +231,7 @@ class CoinbaseRecorder:
                         break
                     await self._handle_raw_message(raw)
             finally:
+                self._emit_ready_rows(cutoff_second=int(time.time()) - self.config.emit_lag_s)
                 if self.flush_task:
                     self.flush_task.cancel()
                     try:
@@ -181,13 +244,21 @@ class CoinbaseRecorder:
         self.session_id = uuid.uuid4().hex[:16]
         self.session_start_ts_s = int(time.time())
         self.orderbook.reset()
-        self.trade_acc.reset()
-        self.book_flow_acc.reset()
-        self.last_trade_price = None
-        self.last_trade_ts_s = None
-        self.heartbeat_counter = None
-        self.last_heartbeat_ts_s = None
-        self.heartbeat_gap_pending = False
+
+        self.trade_buckets.clear()
+        self.book_flow_buckets.clear()
+        self.book_snapshot_by_second.clear()
+        self.heartbeat_counter_by_second.clear()
+        self.heartbeat_gap_seconds.clear()
+
+        self.next_emit_second = None
+        self.last_emitted_book_snapshot = None
+        self.last_emitted_trade_price = None
+        self.last_emitted_trade_second = None
+        self.last_emitted_heartbeat_counter = None
+        self.last_emitted_heartbeat_second = None
+        self.last_received_heartbeat_counter = None
+
         self.snapshot_writer = SnapshotBatchWriter(
             output_dir=self.config.output_dir,
             prefix="snapshots",
@@ -220,80 +291,164 @@ class CoinbaseRecorder:
         channel = str(payload.get("channel", "")).lower()
         if channel == "heartbeats":
             self._handle_heartbeats(payload)
-        elif channel in {"market_trades"}:
+        elif channel == "market_trades":
             self._handle_market_trades(payload)
         elif channel in {"level2", "l2_data"}:
             self._handle_level2(payload)
-        else:
+
+    def _second_already_emitted(self, second_ts: int) -> bool:
+        return self.next_emit_second is not None and second_ts < self.next_emit_second
+
+    def _ensure_emit_cursor(self, second_ts: int | None = None) -> None:
+        if self.next_emit_second is not None:
             return
+        candidates = list(self.trade_buckets.keys()) + list(self.book_snapshot_by_second.keys())
+        if candidates:
+            self.next_emit_second = min(candidates)
+
+    def _trade_bucket(self, second_ts: int) -> TradeSecondAccumulator:
+        bucket = self.trade_buckets.get(second_ts)
+        if bucket is None:
+            bucket = TradeSecondAccumulator()
+            self.trade_buckets[second_ts] = bucket
+        return bucket
+
+    def _book_flow_bucket(self, second_ts: int) -> BookFlowAccumulator:
+        bucket = self.book_flow_buckets.get(second_ts)
+        if bucket is None:
+            bucket = BookFlowAccumulator()
+            self.book_flow_buckets[second_ts] = bucket
+        return bucket
+
+    def _store_book_snapshot(self, second_ts: int) -> None:
+        if not self.orderbook.in_sync:
+            return
+        if self._second_already_emitted(second_ts):
+            return
+        self.book_snapshot_by_second[second_ts] = self.orderbook.snapshot_features()
+        self._ensure_emit_cursor(second_ts)
 
     def _handle_heartbeats(self, payload: dict) -> None:
-        now_s = int(time.time())
+        payload_ts_s = _parse_exchange_second(payload.get("timestamp"))
         for event in payload.get("events", []):
             counter_raw = event.get("heartbeat_counter")
             if counter_raw is None:
                 continue
             counter = int(counter_raw)
-            if self.heartbeat_counter is not None and counter > self.heartbeat_counter + 1:
-                self.heartbeat_gap_pending = True
-            self.heartbeat_counter = counter
-            self.last_heartbeat_ts_s = now_s
+            heartbeat_ts_s = (
+                _parse_exchange_second(event.get("current_time"))
+                or payload_ts_s
+                or int(time.time())
+            )
+            if self.last_received_heartbeat_counter is not None and counter > self.last_received_heartbeat_counter + 1:
+                if not self._second_already_emitted(heartbeat_ts_s):
+                    self.heartbeat_gap_seconds.add(heartbeat_ts_s)
+            self.last_received_heartbeat_counter = counter
+            if self._second_already_emitted(heartbeat_ts_s):
+                continue
+            existing = self.heartbeat_counter_by_second.get(heartbeat_ts_s)
+            if existing is None or counter >= existing:
+                self.heartbeat_counter_by_second[heartbeat_ts_s] = counter
 
     def _handle_market_trades(self, payload: dict) -> None:
+        payload_ts_s = _parse_exchange_second(payload.get("timestamp"))
         for event in payload.get("events", []):
-            trades = event.get("trades", [])
-            for trade in trades:
+            for trade in event.get("trades", []):
                 price = float(trade["price"])
                 size = float(trade["size"])
                 maker_side = str(trade.get("side", "BUY"))
                 trade_ts = parse_coinbase_timestamp(trade.get("time"))
-                trade_ts_s = ts_to_epoch_s(trade_ts)
-                self.last_trade_price = price
-                if trade_ts_s is not None:
-                    self.last_trade_ts_s = trade_ts_s
-                self.trade_acc.add_trade(price, size, maker_side, self.config.large_trade_size_btc)
+                trade_ts_s = ts_to_epoch_s(trade_ts) or payload_ts_s or int(time.time())
+                if self._second_already_emitted(trade_ts_s):
+                    LOGGER.debug("Dropping late trade for already emitted second %s", trade_ts_s)
+                    continue
+                bucket = self._trade_bucket(trade_ts_s)
+                bucket.add_trade(price, size, maker_side, self.config.large_trade_size_btc)
+                self._ensure_emit_cursor(trade_ts_s)
 
     def _handle_level2(self, payload: dict) -> None:
+        payload_ts_s = _parse_exchange_second(payload.get("timestamp"))
+        now_s = int(time.time())
         for event in payload.get("events", []):
             event_type = str(event.get("type", "update")).lower()
             updates = event.get("updates", [])
             if event_type == "snapshot":
                 self.orderbook.apply_snapshot(updates)
+                snapshot_second = None
+                for update in updates:
+                    candidate_second = _parse_exchange_second(update.get("event_time"))
+                    if not _is_bogus_event_second(candidate_second):
+                        snapshot_second = candidate_second
+                        break
+                if snapshot_second is None:
+                    snapshot_second = now_s
+                self._store_book_snapshot(snapshot_second)
                 continue
+
             for update in updates:
                 side = str(update["side"]).lower()
                 price = float(update["price_level"])
                 new_qty = float(update["new_quantity"])
+                event_second = _parse_exchange_second(update.get("event_time"))
+                if event_second is None:
+                    event_second = payload_ts_s or now_s
                 old_qty = self.orderbook.apply_update(side, price, new_qty)
-                self.book_flow_acc.add_update(side, old_qty=old_qty, new_qty=new_qty)
+                if self._second_already_emitted(event_second):
+                    LOGGER.debug("Applied late level2 update for already emitted second %s", event_second)
+                    continue
+                self._book_flow_bucket(event_second).add_update(side, old_qty=old_qty, new_qty=new_qty)
+                self._store_book_snapshot(event_second)
 
     async def _flush_loop(self) -> None:
         while not self.stop_event.is_set():
-            next_boundary = math.floor(time.time()) + 1
-            sleep_s = max(next_boundary - time.time(), 0.0)
-            await asyncio.sleep(sleep_s)
-            second_ts = next_boundary - 1
+            await asyncio.sleep(0.25)
+            cutoff_second = int(time.time()) - self.config.emit_lag_s
+            self._emit_ready_rows(cutoff_second=cutoff_second)
+
+    def _emit_ready_rows(self, *, cutoff_second: int) -> None:
+        self._ensure_emit_cursor()
+        while self.next_emit_second is not None and self.next_emit_second <= cutoff_second:
+            second_ts = self.next_emit_second
             row = self._build_snapshot_row(second_ts)
+            self._discard_second(second_ts)
+            self.next_emit_second += 1
             if row is None:
                 continue
             self.snapshot_writer.add_row(row)
             for handler in self.snapshot_handlers:
                 handler(row)
-            self.trade_acc.reset()
-            self.book_flow_acc.reset()
-            self.heartbeat_gap_pending = False
 
     def _build_snapshot_row(self, second_ts: int) -> dict | None:
-        if not self.orderbook.in_sync and self.last_trade_price is None:
+        current_book_snapshot = self.book_snapshot_by_second.get(second_ts)
+        if current_book_snapshot is not None:
+            book = dict(current_book_snapshot)
+        elif self.last_emitted_book_snapshot is not None:
+            book = dict(self.last_emitted_book_snapshot)
+        else:
             return None
 
-        book = self.orderbook.snapshot_features()
-        heartbeat_lag = None
-        if self.last_heartbeat_ts_s is not None:
-            heartbeat_lag = max(second_ts - self.last_heartbeat_ts_s, 0)
-        trade_lag = None
-        if self.last_trade_ts_s is not None:
-            trade_lag = max(second_ts - self.last_trade_ts_s, 0)
+        trade_bucket = self.trade_buckets.get(second_ts)
+        if trade_bucket is not None and trade_bucket.trade_count > 0:
+            trade_fields = trade_bucket.row_fields()
+            last_trade_price = trade_bucket.last_trade_px
+            trade_second = second_ts
+        else:
+            trade_fields = TradeSecondAccumulator().row_fields()
+            last_trade_price = self.last_emitted_trade_price
+            trade_second = self.last_emitted_trade_second
+        trade_lag = None if trade_second is None else max(second_ts - trade_second, 0)
+
+        book_flow_bucket = self.book_flow_buckets.get(second_ts)
+        book_flow_fields = (
+            book_flow_bucket.row_fields() if book_flow_bucket is not None else BookFlowAccumulator().row_fields()
+        )
+
+        heartbeat_counter = self.heartbeat_counter_by_second.get(second_ts, self.last_emitted_heartbeat_counter)
+        heartbeat_second = (
+            second_ts if second_ts in self.heartbeat_counter_by_second else self.last_emitted_heartbeat_second
+        )
+        heartbeat_lag = None if heartbeat_second is None else max(second_ts - heartbeat_second, 0)
+        heartbeat_gap = bool(second_ts in self.heartbeat_gap_seconds or ((heartbeat_lag or 0) > 2))
 
         row = {
             "session_id": self.session_id,
@@ -301,33 +456,32 @@ class CoinbaseRecorder:
             "reconnect_index": self.reconnect_index,
             "product_id": self.config.product_id,
             "second_ts": int(second_ts),
-            "heartbeat_counter": self.heartbeat_counter,
-            "heartbeat_gap": bool(self.heartbeat_gap_pending or ((heartbeat_lag or 0) > 2)),
+            "heartbeat_counter": heartbeat_counter,
+            "heartbeat_gap": heartbeat_gap,
             "seconds_since_last_heartbeat": heartbeat_lag,
             "seconds_since_last_trade": trade_lag,
-            "last_trade_price": self.last_trade_price,
-            "first_trade_px": self.trade_acc.first_trade_px,
-            "last_trade_px": self.trade_acc.last_trade_px,
-            "max_trade_px": self.trade_acc.max_trade_px,
-            "min_trade_px": self.trade_acc.min_trade_px,
-            "trade_count": self.trade_acc.trade_count,
-            "trade_volume": self.trade_acc.trade_volume,
-            "trade_notional": self.trade_acc.trade_notional,
-            "aggressor_buy_volume": self.trade_acc.aggressor_buy_volume,
-            "aggressor_sell_volume": self.trade_acc.aggressor_sell_volume,
-            "aggressor_signed_volume": self.trade_acc.aggressor_signed_volume,
-            "aggressor_buy_count": self.trade_acc.aggressor_buy_count,
-            "aggressor_sell_count": self.trade_acc.aggressor_sell_count,
-            "large_trade_count": self.trade_acc.large_trade_count,
-            "bid_update_count": self.book_flow_acc.bid_update_count,
-            "ask_update_count": self.book_flow_acc.ask_update_count,
-            "bid_add_size": self.book_flow_acc.bid_add_size,
-            "bid_cancel_size": self.book_flow_acc.bid_cancel_size,
-            "ask_add_size": self.book_flow_acc.ask_add_size,
-            "ask_cancel_size": self.book_flow_acc.ask_cancel_size,
+            "last_trade_price": last_trade_price,
         }
+        row.update(trade_fields)
+        row.update(book_flow_fields)
         row.update(book)
+
+        if current_book_snapshot is not None:
+            self.last_emitted_book_snapshot = dict(current_book_snapshot)
+        if trade_bucket is not None and trade_bucket.trade_count > 0:
+            self.last_emitted_trade_price = trade_bucket.last_trade_px
+            self.last_emitted_trade_second = second_ts
+        if second_ts in self.heartbeat_counter_by_second:
+            self.last_emitted_heartbeat_counter = self.heartbeat_counter_by_second[second_ts]
+            self.last_emitted_heartbeat_second = second_ts
         return row
+
+    def _discard_second(self, second_ts: int) -> None:
+        self.trade_buckets.pop(second_ts, None)
+        self.book_flow_buckets.pop(second_ts, None)
+        self.book_snapshot_by_second.pop(second_ts, None)
+        self.heartbeat_counter_by_second.pop(second_ts, None)
+        self.heartbeat_gap_seconds.discard(second_ts)
 
     def _close_writers(self) -> None:
         if self.snapshot_writer is not None:
