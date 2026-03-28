@@ -26,7 +26,11 @@ BOGUS_EVENT_TIME_CUTOFF_S = 946_684_800  # 2000-01-01 UTC
 
 
 def _parse_exchange_second(value: str | None) -> int | None:
-    parsed = parse_coinbase_timestamp(value)
+    parsed = None
+    try:
+        parsed = parse_coinbase_timestamp(value)
+    except ValueError:
+        parsed = None
     if parsed is not None:
         return ts_to_epoch_s(parsed)
     if not value:

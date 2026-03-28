@@ -252,6 +252,8 @@ Buckets:
 - `300–600s`
 - `600–900s`
 
+If the calibration split is empty or contains only one class, calibration falls back to identity and the raw probabilities are used unchanged.
+
 ## 9. Model artifact
 
 The exported `model.json` contains:

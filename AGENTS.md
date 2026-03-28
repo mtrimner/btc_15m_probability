@@ -278,6 +278,7 @@ Calibration is bucketed by `time_remaining_s`:
 - `600–900s`
 
 If a bucket has too few samples or only one class, it falls back to the global calibrator.
+If the whole calibration split is empty or single-class, calibration falls back to identity and raw probabilities are left unchanged.
 
 ## Model JSON contract
 
@@ -307,7 +308,7 @@ To reproduce the model in Rust:
 
 ### First pass / smoke test
 
-1. Run recorder for 2–4 hours.
+1. Run recorder for 3–4 hours if you also want the trainer to succeed.
 2. Run `inspect_recordings.py`.
 3. Build dataset.
 4. Train the model.
